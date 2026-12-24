@@ -38,6 +38,7 @@ typedef struct {
 esp_err_t sd_db_init(void);
 void sd_db_lock(void);
 void sd_db_unlock(void);
+esp_err_t sd_crypto_init(void);
 
 void sd_db_get_counts(int *routers, int *clients);
 int sd_db_read_page(uint8_t type, int page, int items_per_page, sd_db_record_t *out_buffer);
