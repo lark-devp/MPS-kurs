@@ -230,15 +230,15 @@ static void sniffer_cb(void* buf, wifi_promiscuous_pkt_type_t type) {
     uint8_t frame_type = payload[0];
     const uint8_t *src_mac = &payload[10];
 
-    // Игнорируем мультикаст/широковещательные MAC
+   
     if (src_mac[0] & 0x01) return;
 
-    if (frame_type == 0x80) { // Beacon -> РОУТЕР
+    if (frame_type == 0x80) { 
         char ssid[33] = {0};
         parse_beacon_ssid(payload, length, ssid);
         update_or_add_device(src_mac, DEVICE_ROUTER, ssid, pkt->rx_ctrl.rssi);
     } 
-    else if (frame_type == 0x40) { // Probe Request -> КЛИЕНТ
+    else if (frame_type == 0x40) { 
         update_or_add_device(src_mac, DEVICE_CLIENT, NULL, pkt->rx_ctrl.rssi);
     }
 }
@@ -265,6 +265,7 @@ void init_sniffer_system(void) {
     ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_NULL));
     ESP_ERROR_CHECK(esp_wifi_start());
+    ESP_ERROR_CHECK(sd_crypto_init());
 
     wifi_promiscuous_filter_t filter = { 
         .filter_mask = WIFI_PROMIS_FILTER_MASK_MGMT 
