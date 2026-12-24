@@ -16,17 +16,23 @@
 #include "esp_log.h"
 #include "esp_random.h"
 #include "mbedtls/aes.h"
-#include "esp_efuse.h"
+#include "nvs_flash.h"
+#include "nvs.h"
+#include "mbedtls/platform_util.h"
 
 static const char *TAG = "SD_SPI";
 
-static uint8_t AES_KEY[16];
+#define AES_KEY_SIZE 16
+#define NVS_NAMESPACE "crypto"
+#define NVS_KEY_NAME "sd_key"
 
 typedef struct __attribute__((packed)) {
     uint8_t iv[16];
     uint8_t encrypted_data[sizeof(sd_db_record_t)];
 } sd_disk_record_t;
 
+_Static_assert(sizeof(sd_db_record_t) % 16 == 0,
+               "на 16 без остатка");
 #define PIN_NUM_MISO GPIO_NUM_4
 #define PIN_NUM_MOSI GPIO_NUM_23
 #define PIN_NUM_CLK  GPIO_NUM_14
@@ -48,28 +54,175 @@ void sd_db_unlock(void) {
     }
 }
 
-static void encrypt_record(const sd_db_record_t *src, sd_disk_record_t *dst) {
-    esp_fill_random(dst->iv, sizeof(dst->iv));
+esp_err_t sd_crypto_init(void)
+{
+    nvs_handle_t handle;
+    uint8_t key[AES_KEY_SIZE] = {0};
+    size_t size = sizeof(key);
+
+    esp_err_t err = nvs_open(NVS_NAMESPACE,
+                             NVS_READWRITE,
+                             &handle);
+
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = nvs_get_blob(handle, NVS_KEY_NAME,
+                       key, &size);
+
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        esp_fill_random(key, sizeof(key));
+
+        err = nvs_set_blob(handle, NVS_KEY_NAME,
+                           key, sizeof(key));
+
+        if (err == ESP_OK) {
+            err = nvs_commit(handle);
+        }
+
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Generation");
+        }
+    } else if (err == ESP_OK && size != sizeof(key)) {
+        err = ESP_ERR_INVALID_SIZE;
+    }
+
+    mbedtls_platform_zeroize(key, sizeof(key));
+    nvs_close(handle);
+
+    return err;
+}
+
+static esp_err_t load_aes_key(uint8_t *key)
+{
+    nvs_handle_t handle;
+    size_t size = AES_KEY_SIZE;
+
+    esp_err_t err = nvs_open(NVS_NAMESPACE,
+                             NVS_READONLY,
+                             &handle);
+
+    if (err != ESP_OK) {
+        return err;
+    }
+
+    err = nvs_get_blob(handle, NVS_KEY_NAME,
+                       key, &size);
+
+    nvs_close(handle);
+
+    if (err == ESP_OK && size != AES_KEY_SIZE) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+
+    return err;
+}
+
+static esp_err_t encrypt_record(
+    const sd_db_record_t *src,
+    sd_disk_record_t *dst)
+{
+    uint8_t key[AES_KEY_SIZE] = {0};
     uint8_t iv_copy[16];
-    memcpy(iv_copy, dst->iv, 16);
 
     mbedtls_aes_context ctx;
     mbedtls_aes_init(&ctx);
-    mbedtls_aes_setkey_enc(&ctx, AES_KEY, 128);
-    mbedtls_aes_crypt_cbc(&ctx, MBEDTLS_AES_ENCRYPT, sizeof(sd_db_record_t),
-                          iv_copy, (const unsigned char *)src, dst->encrypted_data);
+
+    esp_err_t err = load_aes_key(key);
+
+    if (err != ESP_OK) {
+        goto cleanup;
+    }
+
+    int ret = mbedtls_aes_setkey_enc(
+        &ctx, key, AES_KEY_SIZE * 8
+    );
+
+    mbedtls_platform_zeroize(key, sizeof(key));
+
+    if (ret != 0) {
+        err = ESP_FAIL;
+        goto cleanup;
+    }
+
+    esp_fill_random(dst->iv, sizeof(dst->iv));
+    memcpy(iv_copy, dst->iv, sizeof(iv_copy));
+
+    ret = mbedtls_aes_crypt_cbc(
+        &ctx,
+        MBEDTLS_AES_ENCRYPT,
+        sizeof(*src),
+        iv_copy,
+        (const unsigned char *)src,
+        dst->encrypted_data
+    );
+
+    if (ret != 0) {
+        err = ESP_FAIL;
+    }
+
+cleanup:
+    mbedtls_platform_zeroize(key, sizeof(key));
     mbedtls_aes_free(&ctx);
+
+    return err;
 }
 
-static void decrypt_record(mbedtls_aes_context *ctx, const sd_disk_record_t *src, sd_db_record_t *dst) {
+static esp_err_t decrypt_record(
+    const sd_disk_record_t *src,
+    sd_db_record_t *dst)
+{
+    uint8_t key[AES_KEY_SIZE] = {0};
     uint8_t iv_copy[16];
-    memcpy(iv_copy, src->iv, 16);
-    mbedtls_aes_crypt_cbc(ctx, MBEDTLS_AES_DECRYPT, sizeof(sd_db_record_t),
-                          iv_copy, src->encrypted_data, (unsigned char *)dst);
+
+    mbedtls_aes_context ctx;
+    mbedtls_aes_init(&ctx);
+
+    esp_err_t err = load_aes_key(key);
+
+    if (err != ESP_OK) {
+        goto cleanup;
+    }
+
+    int ret = mbedtls_aes_setkey_dec(
+        &ctx, key, AES_KEY_SIZE * 8
+    );
+
+    mbedtls_platform_zeroize(key, sizeof(key));
+
+    if (ret != 0) {
+        err = ESP_FAIL;
+        goto cleanup;
+    }
+
+    memcpy(iv_copy, src->iv, sizeof(iv_copy));
+
+    ret = mbedtls_aes_crypt_cbc(
+        &ctx,
+        MBEDTLS_AES_DECRYPT,
+        sizeof(*dst),
+        iv_copy,
+        src->encrypted_data,
+        (unsigned char *)dst
+    );
+
+    if (ret != 0) {
+        err = ESP_FAIL;
+    }
+
+cleanup:
+    mbedtls_platform_zeroize(key, sizeof(key));
+    mbedtls_aes_free(&ctx);
+
+    if (err != ESP_OK) {
+        mbedtls_platform_zeroize(dst, sizeof(*dst));
+    }
+
+    return err;
 }
 
 esp_err_t sd_db_init(void) {
-	esp_err_t err = esp_efuse_read_block(EFUSE_BLK3, AES_KEY, 0, 128);
     if (!sd_mutex) {
         sd_mutex = xSemaphoreCreateMutex();
     }
@@ -127,129 +280,267 @@ esp_err_t sd_db_init(void) {
     return ESP_OK;
 }
 
-static long find_record_offset(FILE *f, const uint8_t *mac, sd_db_record_t *out_rec) {
-    fseek(f, 0, SEEK_SET);
+static long find_record_offset(
+    FILE *f,
+    const uint8_t *mac,
+    sd_db_record_t *out_rec)
+{
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        return -2;
+    }
+
     sd_disk_record_t disk_rec;
+    sd_db_record_t rec;
     long offset = 0;
 
-    mbedtls_aes_context aes_ctx;
-    mbedtls_aes_init(&aes_ctx);
-    mbedtls_aes_setkey_dec(&aes_ctx, AES_KEY, 128);
+    while (1) {
+        size_t bytes = fread(&disk_rec, 1,
+                             sizeof(disk_rec), f);
 
-    while (fread(&disk_rec, sizeof(sd_disk_record_t), 1, f) == 1) {
-        sd_db_record_t rec;
-        decrypt_record(&aes_ctx, &disk_rec, &rec);
-        if (rec.is_valid && memcmp(rec.mac, mac, 6) == 0) {
-            if (out_rec) {
+        if (bytes == 0 && feof(f) && !ferror(f)) {
+            return -1;
+        }
+
+        if (bytes != sizeof(disk_rec)) {
+            ESP_LOGE(TAG, "Database read error");
+            return -2;
+        }
+
+        if (decrypt_record(&disk_rec, &rec) != ESP_OK) {
+            ESP_LOGE(TAG, "Record decryption failed");
+            return -2;
+        }
+
+        if (rec.is_valid == 1 &&
+            memcmp(rec.mac, mac, 6) == 0) {
+
+            if (out_rec != NULL) {
                 *out_rec = rec;
             }
-            mbedtls_aes_free(&aes_ctx);
+
             return offset;
         }
-        offset += sizeof(sd_disk_record_t);
+
+        offset += sizeof(disk_rec);
     }
-    mbedtls_aes_free(&aes_ctx);
-    return -1;
 }
 
-void sd_db_get_counts(int *routers, int *clients) {
+void sd_db_get_counts(int *routers, int *clients)
+{
     *routers = 0;
     *clients = 0;
 
     sd_db_lock();
+
     FILE *f = fopen(SD_DB_PATH, "rb");
+
     if (!f) {
         sd_db_unlock();
         return;
     }
 
-    mbedtls_aes_context aes_ctx;
-    mbedtls_aes_init(&aes_ctx);
-    mbedtls_aes_setkey_dec(&aes_ctx, AES_KEY, 128);
-
     sd_disk_record_t disk_rec;
     sd_db_record_t rec;
-    while (fread(&disk_rec, sizeof(sd_disk_record_t), 1, f) == 1) {
-        decrypt_record(&aes_ctx, &disk_rec, &rec);
-        if (rec.is_valid) {
-            if (rec.type == 0) (*routers)++;
-            else (*clients)++;
+
+    size_t bytes;
+
+    while ((bytes = fread(&disk_rec, 1,
+                          sizeof(disk_rec), f))
+           == sizeof(disk_rec)) {
+
+        if (decrypt_record(&disk_rec, &rec) != ESP_OK) {
+            ESP_LOGE(TAG, "Record decryption failed");
+
+            *routers = 0;
+            *clients = 0;
+
+            break;
+        }
+
+        if (rec.is_valid == 1) {
+            if (rec.type == 0) {
+                (*routers)++;
+            } else if (rec.type == 1) {
+                (*clients)++;
+            }
         }
     }
-    mbedtls_aes_free(&aes_ctx);
+
+    if (ferror(f) ||
+        (bytes > 0 && bytes < sizeof(disk_rec))) {
+
+        ESP_LOGE(TAG, "Database read error");
+
+        *routers = 0;
+        *clients = 0;
+    }
+
+    mbedtls_platform_zeroize(&rec, sizeof(rec));
+
     fclose(f);
     sd_db_unlock();
 }
+int sd_db_read_page(
+    uint8_t type,
+    int page,
+    int items_per_page,
+    sd_db_record_t *out_buffer)
+{
+    if (page < 0 || items_per_page <= 0 ||
+        out_buffer == NULL) {
+        return 0;
+    }
 
-int sd_db_read_page(uint8_t type, int page, int items_per_page, sd_db_record_t *out_buffer) {
     int read_count = 0;
-    int skip = page * items_per_page;
+    int64_t skip = (int64_t)page * items_per_page;
 
     sd_db_lock();
+
     FILE *f = fopen(SD_DB_PATH, "rb");
+
     if (!f) {
         sd_db_unlock();
         return 0;
     }
 
-    mbedtls_aes_context aes_ctx;
-    mbedtls_aes_init(&aes_ctx);
-    mbedtls_aes_setkey_dec(&aes_ctx, AES_KEY, 128);
-
     sd_disk_record_t disk_rec;
     sd_db_record_t rec;
-    while (fread(&disk_rec, sizeof(sd_disk_record_t), 1, f) == 1) {
-        decrypt_record(&aes_ctx, &disk_rec, &rec);
-        if (rec.is_valid && rec.type == type) {
+
+    while (read_count < items_per_page) {
+
+        size_t bytes = fread(&disk_rec, 1,
+                             sizeof(disk_rec), f);
+
+        if (bytes == 0 && feof(f) && !ferror(f)) {
+            break;
+        }
+
+        if (bytes != sizeof(disk_rec)) {
+            ESP_LOGE(TAG, "Database read error");
+            read_count = 0;
+            break;
+        }
+
+        if (decrypt_record(&disk_rec, &rec) != ESP_OK) {
+            ESP_LOGE(TAG, "Record decryption failed");
+            read_count = 0;
+            break;
+        }
+
+        if (rec.is_valid == 1 && rec.type == type) {
+
             if (skip > 0) {
                 skip--;
                 continue;
             }
+
+            rec.ssid[sizeof(rec.ssid) - 1] = '\0';
+            rec.vendor[sizeof(rec.vendor) - 1] = '\0';
+
             out_buffer[read_count++] = rec;
-            if (read_count >= items_per_page) break;
         }
     }
-    mbedtls_aes_free(&aes_ctx);
+
+    mbedtls_platform_zeroize(&rec, sizeof(rec));
+
     fclose(f);
     sd_db_unlock();
+
     return read_count;
 }
-
-void sd_logger_task(void *pvParameter) {
+void sd_logger_task(void *pvParameter)
+{
     sd_log_queue_item_t item;
-    ESP_LOGI(TAG, "Encrypted SD Logger task running on Core %d", xPortGetCoreID());
+
+    ESP_LOGI(TAG,
+             "Encrypted SD Logger running on Core %d",
+             xPortGetCoreID());
 
     while (1) {
-        if (xQueueReceive(sd_log_queue, &item, portMAX_DELAY) == pdTRUE) {
-            sd_db_lock();
-            FILE *f = fopen(SD_DB_PATH, "r+b");
-            if (!f) {
-                f = fopen(SD_DB_PATH, "w+b");
-            }
 
-            if (f) {
-                sd_db_record_t existing_rec;
-                long offset = find_record_offset(f, item.record.mac, &existing_rec);
-                sd_disk_record_t disk_rec;
-
-                if (item.op == LOG_OP_UPDATE_RSSI && offset >= 0) {
-                    existing_rec.rssi = item.record.rssi;
-                    encrypt_record(&existing_rec, &disk_rec);
-                    fseek(f, offset, SEEK_SET);
-                    fwrite(&disk_rec, sizeof(sd_disk_record_t), 1, f);
-                } else if (item.op == LOG_OP_ADD_NEW) {
-                    encrypt_record(&item.record, &disk_rec);
-                    if (offset >= 0) {
-                        fseek(f, offset, SEEK_SET);
-                    } else {
-                        fseek(f, 0, SEEK_END);
-                    }
-                    fwrite(&disk_rec, sizeof(sd_disk_record_t), 1, f);
-                }
-                fflush(f);
-                fclose(f);
-            }
-            sd_db_unlock();
+        if (xQueueReceive(sd_log_queue,
+                          &item,
+                          portMAX_DELAY) != pdTRUE) {
+            continue;
         }
+
+        sd_db_lock();
+
+        FILE *f = fopen(SD_DB_PATH, "r+b");
+
+        if (!f) {
+            ESP_LOGE(TAG, "Cannot open database");
+            sd_db_unlock();
+            continue;
+        }
+
+        sd_db_record_t existing_rec = {0};
+        sd_disk_record_t disk_rec;
+
+        long offset = find_record_offset(
+            f,
+            item.record.mac,
+            &existing_rec
+        );
+
+        if (offset == -2) {
+            goto cleanup;
+        }
+
+        const sd_db_record_t *record = NULL;
+
+        if (item.op == LOG_OP_UPDATE_RSSI &&
+            offset >= 0) {
+
+            existing_rec.rssi = item.record.rssi;
+            record = &existing_rec;
+
+        } else if (item.op == LOG_OP_ADD_NEW) {
+
+            record = &item.record;
+        }
+
+        if (record == NULL) {
+            goto cleanup;
+        }
+
+        if (encrypt_record(record, &disk_rec) != ESP_OK) {
+            ESP_LOGE(TAG, "Record encryption failed");
+            goto cleanup;
+        }
+
+        int seek_result;
+
+        if (offset >= 0) {
+            seek_result = fseek(f, offset, SEEK_SET);
+        } else {
+            seek_result = fseek(f, 0, SEEK_END);
+        }
+
+        if (seek_result != 0) {
+            ESP_LOGE(TAG, "Database seek failed");
+            goto cleanup;
+        }
+
+        if (fwrite(&disk_rec, sizeof(disk_rec), 1, f) != 1 ||
+            fflush(f) != 0) {
+
+            ESP_LOGE(TAG, "Database write failed");
+        }
+
+cleanup:
+
+        mbedtls_platform_zeroize(
+            &existing_rec,
+            sizeof(existing_rec)
+        );
+
+        mbedtls_platform_zeroize(&item, sizeof(item));
+
+        if (fclose(f) != 0) {
+            ESP_LOGE(TAG, "Database close failed");
+        }
+
+        sd_db_unlock();
     }
 }
